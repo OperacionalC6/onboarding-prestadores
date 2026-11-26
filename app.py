@@ -111,8 +111,22 @@ def secret(chave, padrao=None):
         return padrao
 
 
+def hora_brasilia():
+    """Hora de São Paulo. O servidor do Streamlit roda em UTC, 3 horas à frente."""
+    from zoneinfo import ZoneInfo
+    return datetime.now(ZoneInfo("America/Sao_Paulo")).replace(tzinfo=None)
+
+
 def agora():
-    return datetime.now().strftime("%Y-%m-%d %H:%M")
+    return hora_brasilia().strftime("%Y-%m-%d %H:%M")
+
+
+def data_inicio_br(v):
+    """Data de início da operação em dd/mm/aaaa (registros antigos guardavam também a hora)."""
+    try:
+        return date.fromisoformat(str(v)[:10]).strftime("%d/%m/%Y")
+    except ValueError:
+        return v
 
 
 def data_br(txt):
@@ -2000,7 +2014,7 @@ def montar_registro_lote(linha):
                estado_civil=d["estado_civil"] if d["estado_civil"] in ESTADOS_CIVIS else "",
                status_final=STATUS_ATIVO, form_enviado_em=agora())
     inicio = _data_lote(d["operacao_iniciada_em"])
-    reg["operacao_iniciada_em"] = f"{inicio} 00:00" if inicio else agora()
+    reg["operacao_iniciada_em"] = inicio or hora_brasilia().date().isoformat()
     end = {c: d[c] for c in ("cep", "uf", "cidade", "bairro", "logradouro", "numero", "complemento")}
     end["cep"] = so_digitos(end["cep"])
     end["uf"] = end["uf"].upper()
@@ -2163,7 +2177,7 @@ def mensagem_acesso(r):
 # ---------------------------------------------------------------------------
 def situacao_ficha(r):
     if r["status_final"] == STATUS_ATIVO:
-        return f"✅ {STATUS_ATIVO} desde {r['operacao_iniciada_em']}"
+        return f"✅ {STATUS_ATIVO} desde {data_inicio_br(r['operacao_iniciada_em'])}"
     if r["status_entrevista"] != "Aprovado":
         return f"Entrevista: {r['status_entrevista']}"
     feitas = etapas_concluidas(r)
@@ -2616,7 +2630,7 @@ def checklist_etapas(r):
         + [(bool(r["data_integracao"]), "Reunião de integração",
             date.fromisoformat(r["data_integracao"]).strftime("%d/%m/%Y") if r["data_integracao"] else ""),
            (bool(r["padrinho"]), "Padrinho", r["padrinho"])],
-        [(r["status_final"] == STATUS_ATIVO, STATUS_ATIVO, data_br(r["operacao_iniciada_em"]))],
+        [(r["status_final"] == STATUS_ATIVO, STATUS_ATIVO, data_inicio_br(r["operacao_iniciada_em"]))],
     ]
 
 
@@ -2685,7 +2699,7 @@ def onepage_html(r):
         f'<tr><td style="padding:18px 24px 6px">{progresso}</td></tr>'
         f'<tr><td style="padding:12px 24px 8px">{"".join(blocos)}</td></tr>'
         f'<tr><td style="padding:4px 24px 20px;font-size:11px;color:#9CA3AF">'
-        f"Gerado em {datetime.now().strftime('%d/%m/%Y às %H:%M')} pelo sistema de Onboarding de Prestadores."
+        f"Gerado em {hora_brasilia().strftime('%d/%m/%Y às %H:%M')} pelo sistema de Onboarding de Prestadores."
         f"</td></tr></table></div>"
     )
 
@@ -3126,9 +3140,26 @@ def aba_integracao(r):
         st.rerun()
 
 
+def campo_data_inicio(r, rotulo):
+    try:
+        atual = date.fromisoformat(r["operacao_iniciada_em"][:10])
+    except ValueError:
+        atual = hora_brasilia().date()
+    return st.date_input(rotulo, atual, format="DD/MM/YYYY", max_value=hora_brasilia().date(),
+                         key=f"inicio_{r['id']}_{r['atualizado_em']}")
+
+
 def aba_inicio(r):
     if r["status_final"] == STATUS_ATIVO:
-        st.success(f"🎉 {STATUS_ATIVO} desde {r['operacao_iniciada_em']}.")
+        st.success(f"🎉 {STATUS_ATIVO} desde {data_inicio_br(r['operacao_iniciada_em'])}.")
+        c1, c2, _ = st.columns([1, 1, 2], vertical_alignment="bottom")
+        with c1:
+            nova = campo_data_inicio(r, "Data de início da operação")
+        if c2.button("💾 Salvar data", key=f"salva_inicio_{r['id']}",
+                     disabled=nova.isoformat() == r["operacao_iniciada_em"][:10]):
+            atualizar(r["id"], operacao_iniciada_em=nova.isoformat())
+            avisar(f"Data de início alterada para {nova.strftime('%d/%m/%Y')}.")
+            st.rerun()
         return
     pend = pendencias(r)
     if not cnpj_pendente(r) and r["doc_status"] == DOC_APROVADA_PEND:
@@ -3139,8 +3170,11 @@ def aba_inicio(r):
     else:
         st.write("Todas as etapas foram concluídas. Confirme o início das operações.")
         forcar = True
+    c1, _ = st.columns([1, 3])
+    with c1:
+        inicio = campo_data_inicio(r, "Data de início da operação (pode ser retroativa)")
     if st.button("🚀 Iniciar operação", key=f"ativa_{r['id']}", type="primary", disabled=not forcar):
-        atualizar(r["id"], status_final=STATUS_ATIVO, operacao_iniciada_em=agora())
+        atualizar(r["id"], status_final=STATUS_ATIVO, operacao_iniciada_em=inicio.isoformat())
         avisar("Operação iniciada! Prestador ativo." + ir_para_proxima(r["id"], 6, True), "🚀")
         st.rerun()
 
@@ -3246,11 +3280,6 @@ MODELOS_PAGAMENTO = {
         ("adiantamento", "Adiantamento", "desconto"),
     ],
 }
-
-
-def hora_brasilia():
-    from zoneinfo import ZoneInfo
-    return datetime.now(ZoneInfo("America/Sao_Paulo"))
 
 
 def fmt_brl(v):
