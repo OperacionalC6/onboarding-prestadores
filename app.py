@@ -3805,6 +3805,19 @@ VALORES_PAG = ("producao", "comissao_producao", "plus_meta", "ajuda_custo", "bon
                "premiacao", "adiantamento")
 
 
+def rotulo_pag(col):
+    """Cabeçalho mostrado na planilha: valores em reais levam (R$)."""
+    return f"{col} (R$)" if COLUNAS_PAG_LOTE.get(col) in VALORES_PAG else col
+
+
+def padronizar_colunas_pag(tab):
+    """Aceita cabeçalhos sem acento, em maiúsculas ou com (R$), ex.: Bonus de Performance."""
+    def chave(c):
+        return " ".join(_cabecalho(c).replace("(r$)", "").replace("r$", "").split())
+    oficiais = {chave(c): c for c in COLUNAS_PAG_LOTE}
+    return tab.rename(columns={c: oficiais.get(chave(c), c) for c in tab.columns})
+
+
 def planilha_pagamentos_modelo(df, modelo):
     """Planilha de um modelo, já com os prestadores ativos (nome, CNPJ e e-mail corporativo)."""
     from openpyxl.styles import Font, PatternFill
@@ -3817,14 +3830,16 @@ def planilha_pagamentos_modelo(df, modelo):
                "Parceiro": r["nome_completo"] or r["nome"],
                "CNPJ do Parceiro": fmt_cnpj(r["cnpj"]) if r["cnpj"] else "",
                "E-mail do Parceiro": r["email_corporativo"] or r["email"]} for _, r in ativos.iterrows()]
-    tab = pd.DataFrame(linhas, columns=COLUNAS_PAG_MODELO[modelo])
+    tab = pd.DataFrame(linhas, columns=COLUNAS_PAG_MODELO[modelo]).rename(columns=rotulo_pag)
     explica = ([f"Planilha do {modelo}. Para o outro modelo, baixe a outra planilha.",
                 "Uma linha por parceiro. Linhas sem valores (produção e comissões zeradas) são ignoradas."]
                + (["Comissão por Produção (Produção × % Comissão) e Comissão Seguros (R$ 20 por seguro) são "
                    "calculadas pelo sistema.", "% Comissão: digite o número, ex.: 0,4 para 0,4%."]
                   if modelo == "Modelo Antigo" else [])
                + ["Parceiro é o nome que aparece no resumo e no PDF.",
-                  "Valores em reais: 1.234,56 ou 1234.56. Adiantamento é descontado do total."])
+                  "Produção Comissionada (R$) é o valor total produzido no período, em reais "
+                  "(aparece no resumo e no PDF). Número de Contratos e de Seguros são quantidades.",
+                  "Colunas com (R$) são valores em reais: 1.234,56 ou 1234.56. Adiantamento é descontado do total."])
     instr = pd.DataFrame({"Como preencher": explica + [
         "Comissão Total (Valor a Receber) = soma dos detalhes menos o Adiantamento (calculada pelo sistema).",
         "O e-mail vai para o E-mail do Parceiro, com cópia para o financeiro, com o PDF anexo.",
@@ -3839,6 +3854,10 @@ def planilha_pagamentos_modelo(df, modelo):
             c.font = Font(bold=True)
             c.fill = PatternFill("solid", fgColor="FDE7D3")
             ws.column_dimensions[c.column_letter].width = 34 if col in ("Parceiro", "E-mail do Parceiro") else 18
+            if col.endswith("(R$)"):
+                c.fill = PatternFill("solid", fgColor="FFF2CC")
+                for r in range(2, len(tab) + 60):
+                    ws.cell(row=r, column=i).number_format = "#,##0.00"
         ws.freeze_panes = "E2"
         w.sheets["Como preencher"].column_dimensions["A"].width = 120
     return buf.getvalue()
@@ -3854,7 +3873,7 @@ def ler_linha_pagamento(linha, modelo):
         x = ler_valor(v[c])
         if x is None:
             erros.append(f"{c.replace('_', ' ')} inválido")
-        d[c] = x or 0.0
+        d[c] = round(x or 0.0, 2)
     pct = ler_valor(v["pct_comissao"].replace("%", ""))
     if pct is None:
         erros.append("% Comissão inválido")
@@ -3908,6 +3927,9 @@ def pagamento_lote():
     except Exception as e:
         st.error(f"Não consegui ler a planilha: {e}")
         return
+    tab = padronizar_colunas_pag(tab)
+    faltam = [rotulo_pag(c) for c in COLUNAS_PAG_MODELO[modelo] if c not in tab.columns]
+    estranhas = [c for c in tab.columns if c not in COLUNAS_PAG_LOTE and not str(c).startswith("Unnamed")]
     if "Parceiro" not in tab.columns:
         st.error("A planilha precisa ter a coluna **Parceiro** (use a planilha baixada aqui).")
         return
@@ -3917,6 +3939,10 @@ def pagamento_lote():
                                                - {"Ajuda de Custo", "Premiação", "Adiantamento"}) & set(tab.columns):
         st.error(f"Esta planilha é do {outro}. Troque o Template acima para {outro} e envie de novo.")
         return
+    if faltam or estranhas:
+        st.warning("Confira os cabeçalhos: "
+                   + (f"faltando {', '.join(faltam)} (lido como zero). " if faltam else "")
+                   + (f"não reconhecido(s): {', '.join(map(str, estranhas))} (ignorado)." if estranhas else ""))
     itens = []
     for n, (_, linha) in enumerate(tab.iterrows(), start=2):
         if not str(linha.get("Parceiro", "")).strip():
@@ -3933,7 +3959,23 @@ def pagamento_lote():
     def situacao(it):
         if it["chave"] in enviados:
             return enviados[it["chave"]]
-        return "❌ " + "; ".join(it["erros"]) if it["erros"] else "✅ Pronto para enviar"
+        if it["erros"]:
+            return "❌ " + "; ".join(it["erros"])
+        d = it["d"]
+        if d["producao"] and d["producao"] < d["comissao_producao"]:
+            return f"⚠️ Pronto, mas confira: Produção Comissionada ({fmt_brl(d['producao'])}) menor que a comissão"
+        return "✅ Pronto para enviar"
+
+    def enviar(it):
+        d = dict(it["d"], registro=hora_brasilia().strftime("%d/%m/%Y, %H:%M:%S"))
+        try:
+            enviar_pagamento(d, resumo_pagamento_pdf(d))
+            enviados[it["chave"]] = f"📧 Enviado às {hora_brasilia():%H:%M}"
+            return True
+        except Exception as e:
+            enviados.pop(it["chave"], None)
+            st.error(f"{it['d']['parceiro']}: não foi possível enviar ({e}).")
+            return False
 
     st.dataframe(pd.DataFrame([{"Linha": it["linha"], "Parceiro": it["d"]["parceiro"], "E-mail": it["d"]["email"],
                                 "Total a Receber": fmt_brl(it["d"]["total"]), "Situação": situacao(it)}
@@ -3949,27 +3991,30 @@ def pagamento_lote():
         escolha = st.selectbox("Ver o e-mail de", list(rotulos), key=f"pag_lote_prev_{assinatura}")
         it = rotulos[escolha]
         st.html(resumo_pagamento_html(it["d"]))
-        st.download_button("📄 Baixar PDF deste parceiro", lambda: resumo_pagamento_pdf(it["d"]),
+        b1, b2 = st.columns(2)
+        b1.download_button("📄 Baixar PDF deste parceiro", lambda: resumo_pagamento_pdf(it["d"]),
                            nome_pdf_pagamento(it["d"]), mime="application/pdf", on_click="ignore",
-                           key=f"pag_lote_pdf_{it['chave']}")
+                           key=f"pag_lote_pdf_{it['chave']}", width="stretch")
+        if it["chave"] in enviados:
+            b2.button(enviados[it["chave"]], disabled=True, key=f"pag_lote_um_{it['chave']}", width="stretch")
+        elif b2.button("📧 Enviar só para este parceiro", key=f"pag_lote_um_{it['chave']}", width="stretch"):
+            if not usa_email():
+                st.error("O envio de e-mail não está configurado (Secrets [email]).")
+                return
+            if enviar(it):
+                avisar(f"Resumo de comissionamento enviado para {it['d']['parceiro']} ({it['d']['email']}).", "📧")
+                st.rerun()
     pendentes = [it for it in validos if it["chave"] not in enviados]
     copia = ", ".join(cfg_email("copia_pagamentos", COPIA_PAGAMENTO_PADRAO))
     st.caption(f"Cada parceiro recebe o seu resumo no corpo do e-mail e o PDF anexo, com cópia para {copia}.")
-    if pendentes and st.button(f"📧 Enviar {len(pendentes)} e-mail(s)", type="primary", key=f"pag_lote_env_{assinatura}"):
+    if pendentes and st.button(f"📧 Enviar todos os {len(pendentes)} pendente(s)", type="primary", key=f"pag_lote_env_{assinatura}"):
         if not usa_email():
             st.error("O envio de e-mail não está configurado (Secrets [email]).")
             return
         barra = st.progress(0.0, text="Enviando...")
         ok = 0
         for i, it in enumerate(pendentes, start=1):
-            d = dict(it["d"], registro=hora_brasilia().strftime("%d/%m/%Y, %H:%M:%S"))
-            try:
-                enviar_pagamento(d, resumo_pagamento_pdf(d))
-                enviados[it["chave"]] = f"📧 Enviado às {hora_brasilia():%H:%M}"
-                ok += 1
-            except Exception as e:
-                enviados.pop(it["chave"], None)
-                st.error(f"{it['d']['parceiro']}: não foi possível enviar ({e}).")
+            ok += enviar(it)
             barra.progress(i / len(pendentes), text=f"Enviando... {i} de {len(pendentes)}")
         avisar(f"{ok} de {len(pendentes)} resumo(s) de comissionamento enviado(s).", "📧")
         st.rerun()
