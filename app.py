@@ -3667,7 +3667,7 @@ def enviar_pagamento(d, pdf):
         smtp.send_message(msg)
 
 
-def pagamentos():
+def pagamento_individual():
     v = st.session_state.setdefault("pag_versao", 0)  # muda a cada envio para limpar o formulário
 
     def k(nome):
@@ -3784,13 +3784,201 @@ def pagamentos():
         st.rerun()
 
 
+COLUNAS_PAG_LOTE = {
+    "Modelo (Novo ou Antigo)": "modelo", "Início do período": "inicio", "Fim do período": "fim",
+    "Parceiro": "parceiro", "CNPJ do Parceiro": "cnpj", "E-mail do Parceiro": "email",
+    "Número de Contratos": "n_contratos", "Número de Seguros": "n_seguros", "Produção Comissionada": "producao",
+    "% Comissão": "pct_comissao", "Comissão por Produção": "comissao_producao",
+    "Plus Atingimento de Meta": "plus_meta", "Ajuda de Custo": "ajuda_custo",
+    "Bônus de Performance": "bonus_performance", "Complementos": "complementos", "Premiação": "premiacao",
+    "Adiantamento": "adiantamento",
+}
+VALORES_PAG = ("producao", "comissao_producao", "plus_meta", "ajuda_custo", "bonus_performance", "complementos",
+               "premiacao", "adiantamento")
+
+
+def planilha_pagamentos_modelo(df):
+    """Planilha para preencher, já com os prestadores ativos (parceiro, CNPJ e e-mail corporativo)."""
+    from openpyxl.styles import Font, PatternFill
+
+    hoje = hora_brasilia().date()
+    fim = hoje.replace(day=1) - pd.Timedelta(days=1)
+    ini = fim.replace(day=1)
+    ativos = df[df["status_final"] == STATUS_ATIVO].sort_values("nome") if not df.empty else df
+    linhas = [{"Modelo (Novo ou Antigo)": "Novo", "Início do período": ini.strftime("%d/%m/%Y"),
+               "Fim do período": fim.strftime("%d/%m/%Y"),
+               "Parceiro": r["razao_social"] or r["nome_completo"] or r["nome"],
+               "CNPJ do Parceiro": fmt_cnpj(r["cnpj"]) if r["cnpj"] else "",
+               "E-mail do Parceiro": r["email_corporativo"] or r["email"]} for _, r in ativos.iterrows()]
+    tab = pd.DataFrame(linhas, columns=list(COLUNAS_PAG_LOTE))
+    instr = pd.DataFrame({"Como preencher": [
+        "Uma linha por parceiro. Linhas sem valores (produção e comissões zeradas) são ignoradas.",
+        "Modelo: escreva Novo ou Antigo.",
+        "Modelo Novo usa: Comissão por Produção, Ajuda de Custo, Bônus de Performance, Complementos, Premiação e Adiantamento.",
+        "Modelo Antigo usa: % Comissão, Plus Atingimento de Meta, Ajuda de Custo, Premiação e Adiantamento. "
+        "Comissão por Produção (Produção × %) e Comissão Seguros (R$ 20 por seguro) são calculadas pelo sistema.",
+        "% Comissão: digite o número, ex.: 0,4 para 0,4%.",
+        "Valores em reais: 1.234,56 ou 1234.56. Adiantamento é descontado do total.",
+        "Comissão Total (Valor a Receber) = soma dos detalhes menos o Adiantamento (calculada pelo sistema).",
+        "O e-mail vai para o E-mail do Parceiro, com cópia para o financeiro, com o PDF anexo.",
+    ]})
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as w:
+        tab.to_excel(w, index=False, sheet_name="Pagamentos")
+        instr.to_excel(w, index=False, sheet_name="Como preencher")
+        ws = w.sheets["Pagamentos"]
+        for i, col in enumerate(tab.columns, start=1):
+            c = ws.cell(row=1, column=i)
+            c.font = Font(bold=True)
+            c.fill = PatternFill("solid", fgColor="FDE7D3")
+            ws.column_dimensions[c.column_letter].width = 34 if col in ("Parceiro", "E-mail do Parceiro") else 18
+        ws.freeze_panes = "E2"
+        w.sheets["Como preencher"].column_dimensions["A"].width = 120
+    return buf.getvalue()
+
+
+def ler_linha_pagamento(linha):
+    """Converte uma linha da planilha no dicionário do resumo. Retorna (dados, erros)."""
+    v = {campo: str(linha.get(col, "") or "").strip() for col, campo in COLUNAS_PAG_LOTE.items()}
+    v = {c: ("" if x.lower() in ("nan", "none", "nat") else x) for c, x in v.items()}
+    erros = []
+    modelo = "Modelo Antigo" if v["modelo"].lower().startswith("ant") else "Modelo Novo"
+    d = {"modelo": modelo, "parceiro": v["parceiro"], "cnpj": so_digitos(v["cnpj"]), "email": v["email"].lower()}
+    for c in VALORES_PAG:
+        x = ler_valor(v[c])
+        if x is None:
+            erros.append(f"{c.replace('_', ' ')} inválido")
+        d[c] = x or 0.0
+    pct = ler_valor(v["pct_comissao"].replace("%", ""))
+    if pct is None:
+        erros.append("% Comissão inválido")
+    d["pct_comissao"] = pct or 0.0
+    for c in ("n_contratos", "n_seguros"):
+        x = ler_valor(v[c])
+        d[c] = int(x or 0)
+    for c in ("inicio", "fim"):
+        iso = _data_lote(v[c])
+        d[c] = date.fromisoformat(iso) if iso else None
+    if not d["inicio"] or not d["fim"]:
+        erros.append("período inválido")
+    elif d["fim"] < d["inicio"]:
+        erros.append("fim do período antes do início")
+    if not d["parceiro"]:
+        erros.append("sem parceiro")
+    if len(d["cnpj"]) != 14:
+        erros.append("CNPJ sem 14 dígitos")
+    if erro_email(d["email"]):
+        erros.append("e-mail inválido")
+    for chave, _, _ in MODELOS_PAGAMENTO[modelo]:
+        d.setdefault(chave, 0.0)
+    d["registro"] = hora_brasilia().strftime("%d/%m/%Y, %H:%M:%S")
+    if not erros:
+        calcular_pagamento(d)
+    else:
+        d.setdefault("total", 0.0)
+    return d, erros
+
+
+def pagamento_lote():
+    import hashlib
+
+    df = carregar()
+    st.caption("Baixe a planilha (já vem com os prestadores ativos), preencha os valores e envie de volta. "
+               "Você vê a prévia de cada e-mail e PDF antes de enviar.")
+    st.download_button("⬇️ Baixar planilha de pagamentos", lambda: planilha_pagamentos_modelo(df),
+                       f"pagamentos_{hora_brasilia():%Y-%m}.xlsx", on_click="ignore",
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    arq = st.file_uploader("Planilha preenchida (.xlsx)", type=["xlsx", "csv"],
+                           key=f"pag_lote_arq_{st.session_state.setdefault('pag_lote_versao', 0)}")
+    if arq is None:
+        return
+    assinatura = hashlib.md5(arq.getvalue()).hexdigest()[:10]
+    try:
+        tab = (pd.read_csv(arq, dtype=str, keep_default_na=False) if arq.name.lower().endswith(".csv")
+               else pd.read_excel(arq, dtype=str, sheet_name=0).fillna(""))
+    except Exception as e:
+        st.error(f"Não consegui ler a planilha: {e}")
+        return
+    if "Parceiro" not in tab.columns:
+        st.error("A planilha precisa ter a coluna **Parceiro** (use a planilha baixada aqui).")
+        return
+    itens = []
+    for n, (_, linha) in enumerate(tab.iterrows(), start=2):
+        if not str(linha.get("Parceiro", "")).strip():
+            continue
+        d, erros = ler_linha_pagamento(linha)
+        if not erros and not d["producao"] and not d["total"]:
+            continue  # linha sem valores: parceiro sem pagamento neste período
+        itens.append({"linha": n, "d": d, "erros": erros, "chave": f"{assinatura}_{n}"})
+    if not itens:
+        st.info("Nenhuma linha com valores. Preencha a produção e as comissões de quem vai receber.")
+        return
+    enviados = st.session_state.setdefault("pag_lote_enviados", {})
+
+    def situacao(it):
+        if it["chave"] in enviados:
+            return enviados[it["chave"]]
+        return "❌ " + "; ".join(it["erros"]) if it["erros"] else "✅ Pronto para enviar"
+
+    st.dataframe(pd.DataFrame([{"Linha": it["linha"], "Parceiro": it["d"]["parceiro"], "E-mail": it["d"]["email"],
+                                "Modelo": it["d"]["modelo"].replace("Modelo ", ""),
+                                "Total a Receber": fmt_brl(it["d"]["total"]), "Situação": situacao(it)}
+                               for it in itens]), hide_index=True, width="stretch")
+    validos = [it for it in itens if not it["erros"]]
+    st.markdown(f"**{len(validos)}** pronto(s) · total geral **{fmt_brl(sum(it['d']['total'] for it in validos))}**"
+                + (f" · {len(itens) - len(validos)} com erro (corrija na planilha e envie de novo)"
+                   if len(validos) < len(itens) else ""))
+
+    st.markdown("##### Prévia")
+    rotulos = {f"Linha {it['linha']} · {it['d']['parceiro']}": it for it in validos}
+    if rotulos:
+        escolha = st.selectbox("Ver o e-mail de", list(rotulos), key=f"pag_lote_prev_{assinatura}")
+        it = rotulos[escolha]
+        st.html(resumo_pagamento_html(it["d"]))
+        st.download_button("📄 Baixar PDF deste parceiro", lambda: resumo_pagamento_pdf(it["d"]),
+                           nome_pdf_pagamento(it["d"]), mime="application/pdf", on_click="ignore",
+                           key=f"pag_lote_pdf_{it['chave']}")
+    pendentes = [it for it in validos if it["chave"] not in enviados]
+    copia = ", ".join(cfg_email("copia_pagamentos", COPIA_PAGAMENTO_PADRAO))
+    st.caption(f"Cada parceiro recebe o seu resumo no corpo do e-mail e o PDF anexo, com cópia para {copia}.")
+    if pendentes and st.button(f"📧 Enviar {len(pendentes)} e-mail(s)", type="primary", key=f"pag_lote_env_{assinatura}"):
+        if not usa_email():
+            st.error("O envio de e-mail não está configurado (Secrets [email]).")
+            return
+        barra = st.progress(0.0, text="Enviando...")
+        ok = 0
+        for i, it in enumerate(pendentes, start=1):
+            d = dict(it["d"], registro=hora_brasilia().strftime("%d/%m/%Y, %H:%M:%S"))
+            try:
+                enviar_pagamento(d, resumo_pagamento_pdf(d))
+                enviados[it["chave"]] = f"📧 Enviado às {hora_brasilia():%H:%M}"
+                ok += 1
+            except Exception as e:
+                enviados.pop(it["chave"], None)
+                st.error(f"{it['d']['parceiro']}: não foi possível enviar ({e}).")
+            barra.progress(i / len(pendentes), text=f"Enviando... {i} de {len(pendentes)}")
+        avisar(f"{ok} de {len(pendentes)} resumo(s) de comissionamento enviado(s).", "📧")
+        st.rerun()
+    elif not pendentes and validos:
+        st.success("Todos os resumos desta planilha já foram enviados.")
+
+
+def pagamentos():
+    forma = st.segmented_control("Como enviar", ["📄 Um parceiro", "📊 Planilha (vários parceiros)"],
+                                 default="📄 Um parceiro", key="pag_forma", required=True)
+    if forma.startswith("📊"):
+        pagamento_lote()
+    else:
+        pagamento_individual()
+
+
 # Páginas do painel RH: (chave, título no menu, descrição, função)
 MENU_RH = [
     ("quadro", "🗂️ Quadro", "Acompanhe cada prestador da entrevista ao início das operações.", quadro_kanban),
     ("novo", "➕ Novo candidato", "Cadastre o candidato e gere o código de acesso.", novo_candidato),
     ("comparativo", "📈 Comparativo", "Ranking e avaliações por vaga.", comparativo),
     ("base", "📋 Base completa", "Todos os registros, com exportação em CSV.", base_completa),
-    ("pagamentos", "💰 Pagamentos", "Preencha o resumo de comissionamento e envie ao parceiro com o PDF.", pagamentos),
+    ("pagamentos", "💰 Pagamentos", "Resumo de comissionamento por e-mail com PDF: um parceiro ou vários pela planilha.", pagamentos),
 ]
 
 
