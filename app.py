@@ -2081,8 +2081,16 @@ def montar_registro_lote(linha):
         campos, av = dados_cnpj_lote(d["cnpj"], d["razao_social"], vaga)
         reg.update(campos)
         avisos += av
+        # Prestador já atuante: o CNPJ vale como regular; o resultado da consulta fica registrado na fonte.
+        reg.update(cnpj_apto=SIM, fonte_validacao=f"{reg['fonte_validacao'].replace('declarados', 'informados')} · "
+                                                  "prestador já atuante, CNPJ considerado regular no cadastro em lote")
     else:
         reg["possui_cnpj"] = "Não"
+    # Já atua: todas as etapas anteriores ficam concluídas (sem disparar e-mail).
+    reg.update(doc_status=DOC_APROVADA, doc_validado_em=agora(), doc_obs="Cadastro em lote: prestador já atuante.",
+               contrato_enviado=SIM, contrato_assinado=SIM, contrato_data=f"{reg['operacao_iniciada_em']} 00:00",
+               onb_material=SIM, onb_metas=SIM, onb_cultura=SIM, padrinho="N/A (já atuante)",
+               data_integracao=reg["operacao_iniciada_em"], **{k: SIM for k in ITENS_ACESSOS})
     return reg, avisos
 
 
@@ -2192,8 +2200,8 @@ def importar_lote():
         df = carregar()
         st.caption("Baixe a planilha com todos os cadastros, complete o que faltar e inclua as pessoas novas em "
                    "linhas novas, com a coluna ID em branco. Depois envie a planilha de volta aqui. "
-                   "Células vazias não apagam nada. Pessoas novas entram aprovadas e com a operação iniciada "
-                   "(Etapa 7 · Início). Nenhum e-mail é enviado.")
+                   "Células vazias não apagam nada. Pessoas novas entram como já atuantes: todas as etapas concluídas e "
+                   "operação iniciada (Etapa 7 · Início). Nenhum e-mail é enviado.")
         st.download_button("⬇️ Baixar planilha com todos os cadastros", lambda: planilha_cadastros(df),
                            f"cadastros_{hora_brasilia():%Y-%m-%d}.xlsx", on_click="ignore",
                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
