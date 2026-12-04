@@ -1994,58 +1994,154 @@ def _data_lote(v):
     return ""
 
 
-def montar_registro_lote(linha):
-    """Converte uma linha da planilha em registro pronto, já aprovado e com a operação iniciada.
-    O que faltar fica em branco para o RH completar depois. Retorna (registro, avisos)."""
+COL_ID_LOTE = "ID (não alterar)"
+COL_SITUACAO_LOTE = "Situação (só consulta)"
+CAMPOS_END = ("cep", "uf", "cidade", "bairro", "logradouro", "numero", "complemento")
+
+
+def ler_linha_lote(linha):
+    """Valores da linha da planilha, já normalizados. Célula vazia vira ""."""
     d = {campo: str(linha.get(col, "") or "").strip() for col, campo in COLUNAS_LOTE.items()}
     d = {c: ("" if v.lower() in ("nan", "none", "nat") else v) for c, v in d.items()}
+    return {
+        "nome_completo": titulo_nome(d["nome_completo"]) if d["nome_completo"] else "",
+        "cpf": so_digitos(d["cpf"]), "rg": d["rg"].upper(), "data_nascimento": _data_lote(d["data_nascimento"]),
+        "telefone": fmt_tel(d["telefone"]) if d["telefone"] else "",
+        "telefone_corporativo": fmt_tel(d["telefone_corporativo"]) if d["telefone_corporativo"] else "",
+        "email": d["email"].lower(), "email_corporativo": d["email_corporativo"].lower(),
+        "estado_civil": next((e for e in ESTADOS_CIVIS if e.lower().startswith(d["estado_civil"].lower()[:5])), "")
+        if d["estado_civil"] else "",
+        "cep": so_digitos(d["cep"]), "uf": d["uf"].upper(), "cidade": d["cidade"], "bairro": d["bairro"],
+        "logradouro": d["logradouro"], "numero": d["numero"], "complemento": d["complemento"],
+        "cnpj": so_digitos(d["cnpj"]), "razao_social": d["razao_social"],
+        "vaga": d["vaga"] if d["vaga"] in VAGAS else "",
+        "operacao_iniciada_em": _data_lote(d["operacao_iniciada_em"]),
+    }
+
+
+def dados_cnpj_lote(cnpj, razao, vaga):
+    """Consulta o CNPJ na Receita e devolve (campos, avisos) para gravar no cadastro."""
+    campos = dict(possui_cnpj=SIM, cnpj=cnpj, razao_social=razao, natureza_juridica="", situacao_cnpj="",
+                  is_mei="", regime_tributario="", tem_cnae="", cnae_principal="", cnaes_secundarios="",
+                  cnpj_apto="")
+    res = consultar_cnpj(cnpj) if cnpj_valido(cnpj) else {"status": "invalido"}
+    if res["status"] != "ok":
+        campos["fonte_validacao"] = "Cadastro em lote: dados declarados, conferir no cartão"
+        return campos, ["CNPJ inválido" if res["status"] == "invalido" else "CNPJ não confirmado na Receita"]
+    cnaes = [res["cnae_principal"]] + res["cnaes_secundarios"]
+    tem_cnae = CNAE_EXIGIDO in [so_digitos(x).zfill(7) for x in cnaes if x]
+    is_mei = bool(res["is_mei"])
+    apto, _ = avaliar_regras(is_mei, tem_cnae, res["situacao"], vaga)
+    campos.update(razao_social=res["razao_social"] or razao, natureza_juridica=res["natureza_juridica"],
+                  situacao_cnpj=res["situacao"], is_mei=SIM if is_mei else "Não",
+                  regime_tributario="MEI" if is_mei else "", tem_cnae=SIM if tem_cnae else "Não",
+                  cnae_principal=fmt_cnae(res["cnae_principal"]) if res["cnae_principal"] else "",
+                  cnaes_secundarios=", ".join(fmt_cnae(x) for x in res["cnaes_secundarios"]),
+                  fonte_validacao=f"Automática ({res['fonte']}) no cadastro em lote", cnpj_apto=SIM if apto else "Não")
+    return campos, ([] if apto else ["CNPJ fora das regras (MEI, CNAE ou situação)"])
+
+
+def montar_registro_lote(linha):
+    """Converte uma linha da planilha em registro novo, já aprovado e com a operação iniciada.
+    O que faltar fica em branco para o RH completar depois. Retorna (registro, avisos)."""
+    d = ler_linha_lote(linha)
     avisos = []
     reg = {c: "" for c in COLUNAS}
     reg.update(id=pysecrets.token_hex(4), codigo_acesso=pysecrets.token_hex(3).upper(), criado_em=agora(),
                atualizado_em=agora())
-    nome = titulo_nome(d["nome_completo"])
-    vaga = d["vaga"] if d["vaga"] in VAGAS else "Gerente de Negócios"
-    reg.update(nome=nome, nome_completo=nome, vaga=vaga, status_entrevista="Aprovado",
+    vaga = d["vaga"] or "Gerente de Negócios"
+    reg.update({c: d[c] for c in ("nome_completo", "cpf", "rg", "data_nascimento", "telefone",
+                                  "telefone_corporativo", "email", "email_corporativo", "estado_civil")})
+    reg.update(nome=d["nome_completo"], vaga=vaga, status_entrevista="Aprovado",
                obs_entrevista="Cadastro em lote: prestador que já atuava antes do sistema.",
-               email=d["email"].lower(), email_corporativo=d["email_corporativo"].lower(),
-               telefone=fmt_tel(d["telefone"]) if d["telefone"] else "",
-               telefone_corporativo=fmt_tel(d["telefone_corporativo"]) if d["telefone_corporativo"] else "",
-               cpf=so_digitos(d["cpf"]), rg=d["rg"].upper(), data_nascimento=_data_lote(d["data_nascimento"]),
-               estado_civil=d["estado_civil"] if d["estado_civil"] in ESTADOS_CIVIS else "",
-               status_final=STATUS_ATIVO, form_enviado_em=agora())
-    inicio = _data_lote(d["operacao_iniciada_em"])
-    reg["operacao_iniciada_em"] = inicio or hora_brasilia().date().isoformat()
-    end = {c: d[c] for c in ("cep", "uf", "cidade", "bairro", "logradouro", "numero", "complemento")}
-    end["cep"] = so_digitos(end["cep"])
-    end["uf"] = end["uf"].upper()
+               status_final=STATUS_ATIVO, form_enviado_em=agora(),
+               operacao_iniciada_em=d["operacao_iniciada_em"] or hora_brasilia().date().isoformat())
+    end = {c: d[c] for c in CAMPOS_END}
     reg.update(end)
     reg["endereco"] = montar_endereco(end) if any(end.values()) else ""
     if reg["cpf"] and not cpf_valido(reg["cpf"]):
         avisos.append("CPF inválido")
     if d["cnpj"]:
-        cnpj = so_digitos(d["cnpj"])
-        reg.update(possui_cnpj=SIM, cnpj=cnpj, razao_social=d["razao_social"])
-        res = consultar_cnpj(cnpj) if cnpj_valido(cnpj) else {"status": "invalido"}
-        if res["status"] == "ok":
-            cnaes = [res["cnae_principal"]] + res["cnaes_secundarios"]
-            tem_cnae = CNAE_EXIGIDO in [so_digitos(x).zfill(7) for x in cnaes if x]
-            is_mei = bool(res["is_mei"])
-            apto, _ = avaliar_regras(is_mei, tem_cnae, res["situacao"], vaga)
-            reg.update(razao_social=res["razao_social"] or d["razao_social"], natureza_juridica=res["natureza_juridica"],
-                       situacao_cnpj=res["situacao"], is_mei=SIM if is_mei else "Não",
-                       regime_tributario="MEI" if is_mei else "", tem_cnae=SIM if tem_cnae else "Não",
-                       cnae_principal=fmt_cnae(res["cnae_principal"]) if res["cnae_principal"] else "",
-                       cnaes_secundarios=", ".join(fmt_cnae(x) for x in res["cnaes_secundarios"]),
-                       fonte_validacao=f"Automática ({res['fonte']}) no cadastro em lote",
-                       cnpj_apto=SIM if apto else "Não")
-            if not apto:
-                avisos.append("CNPJ fora das regras (MEI, CNAE ou situação)")
-        else:
-            reg["fonte_validacao"] = "Cadastro em lote: dados declarados, conferir no cartão"
-            avisos.append("CNPJ inválido" if res["status"] == "invalido" else "CNPJ não confirmado na Receita")
+        campos, av = dados_cnpj_lote(d["cnpj"], d["razao_social"], vaga)
+        reg.update(campos)
+        avisos += av
     else:
         reg["possui_cnpj"] = "Não"
     return reg, avisos
+
+
+ROTULO_CAMPO_LOTE = {v: k for k, v in COLUNAS_LOTE.items()}
+
+
+def mudancas_lote(r, linha, consultar=False):
+    """O que a linha da planilha muda num cadastro existente. Célula vazia não apaga nada.
+    Retorna (campos, avisos, rótulos dos campos alterados). A Receita só é consultada com consultar=True."""
+    d = ler_linha_lote(linha)
+    campos, avisos = {}, []
+    simples = ("nome_completo", "cpf", "rg", "data_nascimento", "telefone", "telefone_corporativo", "email",
+               "email_corporativo", "estado_civil", "vaga")
+    for c in simples:
+        atual = r[c] or (r["nome"] if c == "nome_completo" else "")  # a planilha mostra o nome quando falta o completo
+        if d[c] and d[c] != atual:
+            campos[c] = d[c]
+    if d["operacao_iniciada_em"] and d["operacao_iniciada_em"] != r["operacao_iniciada_em"][:10]:
+        campos["operacao_iniciada_em"] = d["operacao_iniciada_em"]
+    end = {c: d[c] or r[c] for c in CAMPOS_END}
+    if any(end[c] != r[c] for c in CAMPOS_END):
+        campos.update(end)
+        campos["endereco"] = montar_endereco(end)
+    rotulos = [ROTULO_CAMPO_LOTE[c] for c in campos if c in ROTULO_CAMPO_LOTE and campos[c] != r[c]]
+    if d["cnpj"] and (d["cnpj"] != r["cnpj"] or r["possui_cnpj"] != SIM):
+        rotulos.append("CNPJ")
+        if consultar:
+            novos, av = dados_cnpj_lote(d["cnpj"], d["razao_social"] or r["razao_social"], d["vaga"] or r["vaga"])
+            campos.update(novos)
+            avisos += av
+        else:
+            campos["cnpj"] = d["cnpj"]
+    elif d["razao_social"] and d["razao_social"] != r["razao_social"]:
+        campos["razao_social"] = d["razao_social"]
+        rotulos.append("Razão social")
+    if campos.get("cpf") and not cpf_valido(campos["cpf"]):
+        avisos.append("CPF inválido")
+    if campos and not r["form_enviado_em"] and (r["cpf"] or campos.get("cpf")):
+        campos["form_enviado_em"] = agora()  # libera os dados pessoais na Etapa 2 e no Editar cadastro
+    return campos, avisos, rotulos
+
+
+def planilha_cadastros(df):
+    """Todos os cadastros no formato da planilha de lote, para o RH completar e devolver."""
+    linhas = []
+    for _, r in df.iterrows():
+        linhas.append({
+            COL_ID_LOTE: r["id"], COL_SITUACAO_LOTE: rotulo_etapa(r),
+            "Nome completo": r["nome_completo"] or r["nome"], "CPF": fmt_cpf(r["cpf"]), "RG": r["rg"],
+            "Data de nascimento": data_iso_br(r["data_nascimento"]) if r["data_nascimento"] else "",
+            "Tel. pessoal": r["telefone"], "Tel. corporativo": r["telefone_corporativo"],
+            "E-mail pessoal": r["email"], "E-mail corporativo": r["email_corporativo"],
+            "Estado civil": r["estado_civil"], "CEP": fmt_cep(r["cep"]) if r["cep"] else "", "UF": r["uf"],
+            "Cidade": r["cidade"], "Bairro": r["bairro"], "Endereço (rua)": r["logradouro"], "Número": r["numero"],
+            "Complemento": r["complemento"], "CNPJ": fmt_cnpj(r["cnpj"]) if r["cnpj"] else "",
+            "Razão social": r["razao_social"], "Vaga": r["vaga"],
+            "Início da operação": data_inicio_br(r["operacao_iniciada_em"]) if r["operacao_iniciada_em"] else "",
+        })
+    tab = pd.DataFrame(linhas, columns=[COL_ID_LOTE, COL_SITUACAO_LOTE] + list(COLUNAS_LOTE))
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as w:
+        tab.to_excel(w, index=False, sheet_name="Cadastros")
+        from openpyxl.styles import Font, PatternFill
+        ws = w.sheets["Cadastros"]
+        cinza = PatternFill("solid", fgColor="E5E7EB")
+        for i, col in enumerate(tab.columns, start=1):
+            letra = ws.cell(row=1, column=i).column_letter
+            ws.cell(row=1, column=i).font = Font(bold=True)
+            ws.column_dimensions[letra].width = 30 if col in ("Nome completo", COL_SITUACAO_LOTE, "Razão social",
+                                                                   "E-mail pessoal", "E-mail corporativo") else 16
+            if i <= 2:
+                for linha in range(1, len(tab) + 2):
+                    ws.cell(row=linha, column=i).fill = cinza
+        ws.freeze_panes = "D2"
+    return buf.getvalue()
 
 
 def gravar_registros(registros):
@@ -2057,18 +2153,35 @@ def gravar_registros(registros):
     salvar(pd.concat([df, pd.DataFrame(registros)], ignore_index=True))
 
 
+def gravar_atualizacoes(atualizacoes):
+    """Grava várias alterações de uma vez, sem disparar o e-mail de mudança de etapa."""
+    df = carregar()
+    for pid, campos in atualizacoes:
+        idx = df.index[df["id"] == pid]
+        if len(idx) == 0:
+            continue
+        for c, v in campos.items():
+            df.loc[idx, c] = v
+        df.loc[idx, "atualizado_em"] = agora()
+        if usa_firestore():
+            _gravar_firestore(df.loc[idx[0]].to_dict())
+    if not usa_firestore():
+        salvar(df)
+
+
 def importar_lote():
-    """Cadastro em lote a partir da planilha (o Claude prepara a planilha com os dados enviados no chat)."""
-    with st.expander("📥 Importar cadastros em lote (prestadores que já atuam)"):
-        st.caption("Envie a planilha com uma linha por prestador. Cada um entra aprovado e com a operação iniciada "
-                   "(Etapa 7 · Início). O que faltar fica pendente para completar depois na ficha. "
-                   "Quem já está cadastrado (mesmo CPF ou e-mail) é ignorado. Nenhum e-mail é enviado.")
-        modelo = io.BytesIO()
-        pd.DataFrame(columns=list(COLUNAS_LOTE)).to_excel(modelo, index=False, engine="openpyxl")
-        st.download_button("⬇️ Baixar planilha modelo", modelo.getvalue(), "cadastro_em_lote.xlsx",
-                           "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    """Planilha de cadastros: baixa todos para completar e importa de volta (atualiza e cria)."""
+    with st.expander("📥 Planilha de cadastros: completar dados e cadastrar em lote"):
+        df = carregar()
+        st.caption("Baixe a planilha com todos os cadastros, complete o que faltar e inclua as pessoas novas em "
+                   "linhas novas, com a coluna ID em branco. Depois envie a planilha de volta aqui. "
+                   "Células vazias não apagam nada. Pessoas novas entram aprovadas e com a operação iniciada "
+                   "(Etapa 7 · Início). Nenhum e-mail é enviado.")
+        st.download_button("⬇️ Baixar planilha com todos os cadastros", lambda: planilha_cadastros(df),
+                           f"cadastros_{hora_brasilia():%Y-%m-%d}.xlsx", on_click="ignore",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
         versao = st.session_state.setdefault("lote_versao", 0)
-        arq = st.file_uploader("Planilha (.xlsx ou .csv)", type=["xlsx", "csv"], key=f"lote_arq_{versao}")
+        arq = st.file_uploader("Planilha preenchida (.xlsx ou .csv)", type=["xlsx", "csv"], key=f"lote_arq_{versao}")
         if arq is None:
             return
         try:
@@ -2078,31 +2191,62 @@ def importar_lote():
             st.error(f"Não consegui ler a planilha: {e}")
             return
         if "Nome completo" not in tab.columns:
-            st.error("A planilha precisa ter a coluna **Nome completo** (use a planilha modelo).")
+            st.error("A planilha precisa ter a coluna **Nome completo** (use a planilha baixada aqui).")
             return
         tab = tab[tab["Nome completo"].astype(str).str.strip() != ""]
-        df = carregar()
-        cpfs = set(df["cpf"].map(so_digitos)) - {""}
-        emails = set(df["email"].str.lower()) - {""}
-        novos, repetidos = [], []
+        por_id = {r["id"]: r for _, r in df.iterrows()}
+        por_cpf = {so_digitos(r["cpf"]): r for _, r in df.iterrows() if so_digitos(r["cpf"])}
+        por_email = {r["email"].lower(): r for _, r in df.iterrows() if r["email"]}
+        novos, alteracoes, iguais = [], [], 0
         for _, linha in tab.iterrows():
-            cpf = so_digitos(linha.get("CPF", ""))
-            email = str(linha.get("E-mail pessoal", "")).strip().lower()
-            (repetidos if (cpf and cpf in cpfs) or (email and email in emails) else novos).append(linha)
-        st.write(f"**{len(novos)}** para cadastrar" + (f" · {len(repetidos)} já cadastrado(s), serão ignorados: "
-                 + ", ".join(str(x["Nome completo"]) for x in repetidos) if repetidos else ""))
+            pid = str(linha.get(COL_ID_LOTE, "") or "").strip()
+            r = (por_id.get(pid) if pid else None)
+            if r is None:
+                r = por_cpf.get(so_digitos(linha.get("CPF", "")))
+            if r is None:
+                r = por_email.get(str(linha.get("E-mail pessoal", "")).strip().lower())
+            if r is None:
+                novos.append(linha)
+                continue
+            _, _, rotulos = mudancas_lote(r, linha)
+            if rotulos:
+                alteracoes.append((r, linha, rotulos))
+            else:
+                iguais += 1
+        st.write(f"**{len(alteracoes)}** cadastro(s) para completar · **{len(novos)}** pessoa(s) nova(s) · "
+                 f"{iguais} sem alteração")
+        if alteracoes:
+            st.markdown("**Cadastros que serão completados**")
+            st.dataframe(pd.DataFrame([{"Nome": r["nome"], "Campos alterados": ", ".join(rot)}
+                                       for r, _, rot in alteracoes]), hide_index=True, width="stretch")
+            if any("E-mail pessoal" in rot for _, _, rot in alteracoes):
+                st.caption("⚠️ Trocar o e-mail pessoal muda o login do prestador no sistema.")
         if novos:
-            st.dataframe(pd.DataFrame(novos), hide_index=True, width="stretch")
-        if novos and st.button(f"✅ Cadastrar {len(novos)} prestador(es)", type="primary", key="lote_ok"):
-            registros, resumo = [], []
-            with st.spinner("Cadastrando e consultando os CNPJs na Receita..."):
+            st.markdown("**Pessoas novas**")
+            st.dataframe(pd.DataFrame(novos)[[c for c in COLUNAS_LOTE if c in tab.columns]], hide_index=True,
+                         width="stretch")
+        total = len(alteracoes) + len(novos)
+        if total and st.button(f"✅ Gravar {total} cadastro(s)", type="primary", key="lote_ok"):
+            avisos_gerais = []
+            with st.spinner("Gravando e consultando os CNPJs na Receita..."):
+                atualizacoes = []
+                for r, linha, _ in alteracoes:
+                    campos, avisos, _ = mudancas_lote(r, linha, consultar=True)
+                    atualizacoes.append((r["id"], campos))
+                    if avisos:
+                        avisos_gerais.append(f"{r['nome']} ({'; '.join(avisos)})")
+                gravar_atualizacoes(atualizacoes)
+                registros = []
                 for linha in novos:
                     reg, avisos = montar_registro_lote(linha)
                     registros.append(reg)
-                    resumo.append(f"{reg['nome']}" + (f" ({'; '.join(avisos)})" if avisos else ""))
-            gravar_registros(registros)
+                    if avisos:
+                        avisos_gerais.append(f"{reg['nome']} ({'; '.join(avisos)})")
+                if registros:
+                    gravar_registros(registros)
             st.session_state["lote_versao"] += 1
-            avisar(f"{len(registros)} prestador(es) cadastrado(s): " + ", ".join(resumo) + ".")
+            avisar(f"{len(alteracoes)} cadastro(s) completado(s) e {len(novos)} novo(s)."
+                   + (" Atenção: " + ", ".join(avisos_gerais) + "." if avisos_gerais else ""))
             st.rerun()
 
 
