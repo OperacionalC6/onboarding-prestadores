@@ -90,6 +90,8 @@ COLUNAS = [
     "status_final", "operacao_iniciada_em",
     # Anexos avulsos do RH (lista JSON: descricao, valor, em)
     "outros_anexos",
+    # Dados bancários do prestador (para pagamento)
+    "banco", "agencia", "conta", "chave_pix",
 ]
 
 ETAPAS = {
@@ -1973,14 +1975,28 @@ def novo_candidato():
 
 
 # Planilha de cadastro em lote (prestadores que já atuam e entram direto na Etapa 7 · Início).
+COL_ID_LOTE = "ID (não alterar)"
+COL_SITUACAO_LOTE = "Situação (só consulta)"
 COLUNAS_LOTE = {
     "Nome completo": "nome_completo", "CPF": "cpf", "RG": "rg", "Data de nascimento": "data_nascimento",
     "Tel. pessoal": "telefone", "Tel. corporativo": "telefone_corporativo", "E-mail pessoal": "email",
     "E-mail corporativo": "email_corporativo", "Estado civil": "estado_civil", "CEP": "cep", "UF": "uf",
     "Cidade": "cidade", "Bairro": "bairro", "Endereço (rua)": "logradouro", "Número": "numero",
-    "Complemento": "complemento", "CNPJ": "cnpj", "Razão social": "razao_social", "Vaga": "vaga",
+    "Complemento": "complemento", "CNPJ": "cnpj", "Razão social": "razao_social", "Banco": "banco",
+    "Agência": "agencia", "Conta": "conta", "Chave PIX": "chave_pix", "Vaga": "vaga",
     "Início da operação": "operacao_iniciada_em",
 }
+
+
+def _cabecalho(txt):
+    import unicodedata
+    return unicodedata.normalize("NFKD", str(txt)).encode("ascii", "ignore").decode().strip().lower()
+
+
+def padronizar_colunas_lote(tab):
+    """Aceita cabeçalhos com outra grafia (ex.: BANCO, AGENCIA, CHAVE PIX)."""
+    oficiais = {_cabecalho(c): c for c in list(COLUNAS_LOTE) + [COL_ID_LOTE, COL_SITUACAO_LOTE]}
+    return tab.rename(columns={c: oficiais.get(_cabecalho(c), c) for c in tab.columns})
 
 
 def _data_lote(v):
@@ -1994,8 +2010,6 @@ def _data_lote(v):
     return ""
 
 
-COL_ID_LOTE = "ID (não alterar)"
-COL_SITUACAO_LOTE = "Situação (só consulta)"
 CAMPOS_END = ("cep", "uf", "cidade", "bairro", "logradouro", "numero", "complemento")
 
 
@@ -2014,6 +2028,7 @@ def ler_linha_lote(linha):
         "cep": so_digitos(d["cep"]), "uf": d["uf"].upper(), "cidade": d["cidade"], "bairro": d["bairro"],
         "logradouro": d["logradouro"], "numero": d["numero"], "complemento": d["complemento"],
         "cnpj": so_digitos(d["cnpj"]), "razao_social": d["razao_social"],
+        "banco": d["banco"], "agencia": d["agencia"], "conta": d["conta"], "chave_pix": d["chave_pix"],
         "vaga": d["vaga"] if d["vaga"] in VAGAS else "",
         "operacao_iniciada_em": _data_lote(d["operacao_iniciada_em"]),
     }
@@ -2051,7 +2066,8 @@ def montar_registro_lote(linha):
                atualizado_em=agora())
     vaga = d["vaga"] or "Gerente de Negócios"
     reg.update({c: d[c] for c in ("nome_completo", "cpf", "rg", "data_nascimento", "telefone",
-                                  "telefone_corporativo", "email", "email_corporativo", "estado_civil")})
+                                  "telefone_corporativo", "email", "email_corporativo", "estado_civil",
+                                  "banco", "agencia", "conta", "chave_pix")})
     reg.update(nome=d["nome_completo"], vaga=vaga, status_entrevista="Aprovado",
                obs_entrevista="Cadastro em lote: prestador que já atuava antes do sistema.",
                status_final=STATUS_ATIVO, form_enviado_em=agora(),
@@ -2079,7 +2095,7 @@ def mudancas_lote(r, linha, consultar=False):
     d = ler_linha_lote(linha)
     campos, avisos = {}, []
     simples = ("nome_completo", "cpf", "rg", "data_nascimento", "telefone", "telefone_corporativo", "email",
-               "email_corporativo", "estado_civil", "vaga")
+               "email_corporativo", "estado_civil", "vaga", "banco", "agencia", "conta", "chave_pix")
     for c in simples:
         atual = r[c] or (r["nome"] if c == "nome_completo" else "")  # a planilha mostra o nome quando falta o completo
         if d[c] and d[c] != atual:
@@ -2122,7 +2138,8 @@ def planilha_cadastros(df):
             "Estado civil": r["estado_civil"], "CEP": fmt_cep(r["cep"]) if r["cep"] else "", "UF": r["uf"],
             "Cidade": r["cidade"], "Bairro": r["bairro"], "Endereço (rua)": r["logradouro"], "Número": r["numero"],
             "Complemento": r["complemento"], "CNPJ": fmt_cnpj(r["cnpj"]) if r["cnpj"] else "",
-            "Razão social": r["razao_social"], "Vaga": r["vaga"],
+            "Razão social": r["razao_social"], "Banco": r["banco"], "Agência": r["agencia"], "Conta": r["conta"],
+            "Chave PIX": r["chave_pix"], "Vaga": r["vaga"],
             "Início da operação": data_inicio_br(r["operacao_iniciada_em"]) if r["operacao_iniciada_em"] else "",
         })
     tab = pd.DataFrame(linhas, columns=[COL_ID_LOTE, COL_SITUACAO_LOTE] + list(COLUNAS_LOTE))
@@ -2190,6 +2207,7 @@ def importar_lote():
         except Exception as e:
             st.error(f"Não consegui ler a planilha: {e}")
             return
+        tab = padronizar_colunas_lote(tab)
         if "Nome completo" not in tab.columns:
             st.error("A planilha precisa ter a coluna **Nome completo** (use a planilha baixada aqui).")
             return
@@ -2471,6 +2489,14 @@ def dialogo_editar(r):
         pessoais = campos_pessoais_edicao(r, erros)
     else:
         st.caption("Os dados pessoais (CPF, RG, endereço...) aparecem aqui depois que o candidato enviar o formulário.")
+    st.markdown("##### Dados bancários")
+    b1, b2, b3, b4 = st.columns([1.2, 0.8, 1, 1.6])
+    bancarios = {
+        "banco": b1.text_input("Banco", r["banco"], key=f"ed_banco_{pid}"),
+        "agencia": b2.text_input("Agência", r["agencia"], key=f"ed_agencia_{pid}"),
+        "conta": b3.text_input("Conta", r["conta"], key=f"ed_conta_{pid}"),
+        "chave_pix": b4.text_input("Chave PIX", r["chave_pix"], key=f"ed_pix_{pid}"),
+    }
     c1, c2 = st.columns(2)
     if c1.button("Cancelar", width="stretch", key=f"ed_cancelar_{pid}"):
         _fechar_edicao()
@@ -2494,7 +2520,7 @@ def dialogo_editar(r):
             st.rerun()
         campos = {"nome": titulo_nome(nome), "email": email.strip().lower(), "telefone": fmt_tel(tel),
                   "telefone_corporativo": fmt_tel(tel_corp) if tel_corp.strip() else "", "vaga": vaga,
-                  "email_corporativo": email_corp.strip().lower()}
+                  "email_corporativo": email_corp.strip().lower(), **{c: v.strip() for c, v in bancarios.items()}}
         if pessoais:
             end = pessoais["end"]
             campos.update(nome_completo=titulo_nome(pessoais["nome_completo"]), cpf=so_digitos(pessoais["cpf"]),
@@ -3040,6 +3066,8 @@ def aba_documentos(r):
             "MEI": r["is_mei"], f"CNAE {fmt_cnae(CNAE_EXIGIDO)}": r["tem_cnae"],
             "CNAE principal": r["cnae_principal"], "CNAEs secundários": r["cnaes_secundarios"],
             "Validação": r["fonte_validacao"], "Apto": r["cnpj_apto"],
+            "Banco / Agência / Conta": " / ".join(x for x in (r["banco"], r["agencia"], r["conta"]) if x),
+            "Chave PIX": r["chave_pix"],
         }))
         mostrar_arquivo(r["cartao_cnpj"], "Cartão CNPJ", key=f"dl_cartao_{r['id']}")
         anexar_cartao_pelo_rh(r)
