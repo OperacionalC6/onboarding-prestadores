@@ -904,6 +904,56 @@ def consultar_cep(cep):
     return None
 
 
+@st.cache_data(ttl=7 * 86400, show_spinner=False)
+def _baixar_cidades(uf):
+    """Municípios da UF (IBGE, com reserva na BrasilAPI). Falha não fica em cache."""
+    fontes = [
+        (f"https://servicodados.ibge.gov.br/api/v1/localidades/estados/{uf}/municipios", lambda d: d["nome"]),
+        (f"https://brasilapi.com.br/api/ibge/municipios/v1/{uf}", lambda d: d["nome"].title()),
+    ]
+    for url, nome in fontes:
+        try:
+            r = requests.get(url, timeout=10, headers={"User-Agent": "onboarding-prestadores/1.0"})
+            if r.status_code == 200 and r.json():
+                return sorted({nome(d) for d in r.json()}, key=_cabecalho)
+        except Exception:
+            continue
+    raise RuntimeError("lista de cidades indisponível")
+
+
+def cidades_uf(uf):
+    if not uf:
+        return []
+    try:
+        return _baixar_cidades(uf)
+    except Exception:
+        return []
+
+
+def campo_regiao(c_uf, c_cid, chave, uf_atual="", cidade_atual="", obrigatorio=False, erros=None):
+    """UF e cidade em listas: a cidade depende do estado escolhido. Dá para digitar se a cidade não estiver na lista.
+    Retorna (uf, cidade)."""
+    erros = erros or {}
+    marca = " *" if obrigatorio else ""
+    uf = c_uf.selectbox(f"Região · UF{marca}", UFS[1:], index=UFS[1:].index(uf_atual) if uf_atual in UFS[1:] else None,
+                        placeholder="UF", key=f"{chave}_uf")
+    mostrar_erro(c_uf, erros.get("uf"))
+    lista = cidades_uf(uf)
+    if uf != uf_atual:
+        cidade_atual = ""  # trocou o estado: a cidade gravada não vale mais
+    if cidade_atual and cidade_atual not in lista:
+        lista = [cidade_atual] + lista
+    cidade = c_cid.selectbox(
+        f"Região · Cidade{marca}", lista, index=lista.index(cidade_atual) if cidade_atual in lista else None,
+        placeholder="Escolha a cidade (pode digitar para buscar)" if uf else "Escolha primeiro a UF",
+        disabled=not uf, accept_new_options=True, key=f"{chave}_cid_{uf or 'sem'}")
+    mostrar_erro(c_cid, erros.get("cidade"))
+    cidade = (cidade or "").strip()
+    if cidade and cidade not in lista:
+        cidade = titulo_nome(cidade)
+    return uf or "", cidade
+
+
 def fmt_cep(c):
     c = so_digitos(c)
     return f"{c[:5]}-{c[5:]}" if len(c) == 8 else c
@@ -1928,8 +1978,9 @@ def cadastrar_candidato():
         "nc_email": erro_email(ss.get("nc_email", "")),
         "nc_tel": erro_tel(ss.get("nc_tel", "")),
         "nc_vaga": "" if ss.get("nc_vaga") else "Selecione a vaga.",
-        "nc_reg_cidade": erro_texto(ss.get("nc_reg_cidade", "")),
         "nc_reg_uf": "" if ss.get("nc_reg_uf") else "Selecione o estado.",
+        "nc_reg_cidade": "" if not ss.get("nc_reg_uf") or (ss.get(f"nc_reg_cid_{ss.get('nc_reg_uf')}") or "").strip()
+        else "Escolha a cidade.",
     }
     email = ss.get("nc_email", "").strip().lower()
     if not erros["nc_email"] and (carregar()["email"] == email).any():
@@ -1939,7 +1990,7 @@ def cadastrar_candidato():
         return
     nome = titulo_nome(ss["nc_nome"])
     novo = criar(nome, email, fmt_tel(ss["nc_tel"]), ss["nc_vaga"], ss.get("nc_status") or STATUS_ENTREVISTA[0],
-                 ss["nc_reg_cidade"].strip(), ss["nc_reg_uf"])
+                 ss[f"nc_reg_cid_{ss['nc_reg_uf']}"].strip(), ss["nc_reg_uf"])
     versao = ss.get("nc_versao", 0)
     anexos = {}
     if ss.get(f"nc_cv_{versao}") is not None:
@@ -1949,7 +2000,9 @@ def cadastrar_candidato():
     if anexos:
         atualizar(novo["id"], **anexos)
     # Atribui valores vazios em vez de apagar as chaves: apagar não limpa o que já está na tela.
-    ss.update(nc_nome="", nc_email="", nc_tel="", nc_vaga=None, nc_status=STATUS_ENTREVISTA[0], nc_reg_cidade="", nc_reg_uf=None)
+    ss.update(nc_nome="", nc_email="", nc_tel="", nc_vaga=None, nc_status=STATUS_ENTREVISTA[0], nc_reg_uf=None)
+    for chave in [c for c in ss if str(c).startswith("nc_reg_cid_")]:
+        del ss[chave]
     ss.pop("nc_cv_msg", None)
     ss["nc_versao"] = ss.get("nc_versao", 0) + 1  # troca a chave do upload para limpá-lo
     ss["nc_ok"] = novo
@@ -1979,11 +2032,9 @@ def novo_candidato():
         campo_celular(c1, "nc_tel", erros.get("nc_tel"))
         c2.selectbox("Vaga / Cargo *", VAGAS, index=None, placeholder="Selecione a vaga", key="nc_vaga")
         mostrar_erro(c2, erros.get("nc_vaga"))
-        c1, c2 = st.columns([3, 1])
-        c1.text_input("Região · Cidade *", key="nc_reg_cidade", placeholder="Cidade onde vai atuar")
-        mostrar_erro(c1, erros.get("nc_reg_cidade"))
-        c2.selectbox("Região · UF *", UFS[1:], index=None, placeholder="UF", key="nc_reg_uf")
-        mostrar_erro(c2, erros.get("nc_reg_uf"))
+        c1, c2 = st.columns([1, 3])
+        campo_regiao(c1, c2, "nc_reg", obrigatorio=True,
+                     erros={"uf": erros.get("nc_reg_uf"), "cidade": erros.get("nc_reg_cidade")})
         st.selectbox("Status da entrevista", STATUS_ENTREVISTA, key="nc_status")
         st.file_uploader("Avaliação completa (.md, .pdf ou .docx, opcional)", type=["md", "pdf", "docx"],
                          key=f"nc_av_{ss.get('nc_versao', 0)}")
@@ -2511,11 +2562,8 @@ def dialogo_editar(r):
     opcoes_vaga = VAGAS + ([r["vaga"]] if r["vaga"] and r["vaga"] not in VAGAS else [])
     vaga = st.selectbox("Vaga / Cargo *", opcoes_vaga,
                         index=opcoes_vaga.index(r["vaga"]) if r["vaga"] in opcoes_vaga else 0, key=f"ed_vaga_{pid}")
-    c_r1, c_r2 = st.columns([3, 1])
-    reg_cidade = c_r1.text_input("Região · Cidade", r["regiao_cidade"], key=f"ed_regc_{pid}",
-                                 placeholder="Cidade onde atua")
-    reg_uf = c_r2.selectbox("Região · UF", UFS, index=UFS.index(r["regiao_uf"]) if r["regiao_uf"] in UFS else 0,
-                            key=f"ed_regu_{pid}")
+    c_r1, c_r2 = st.columns([1, 3])
+    reg_uf, reg_cidade = campo_regiao(c_r1, c_r2, f"ed_reg_{pid}", r["regiao_uf"], r["regiao_cidade"])
     if email.strip().lower() != r["email"]:
         st.caption("⚠️ Ao trocar o e-mail, avise o candidato: ele passa a entrar com o e-mail novo.")
     pessoais = {}
@@ -2555,7 +2603,7 @@ def dialogo_editar(r):
         campos = {"nome": titulo_nome(nome), "email": email.strip().lower(), "telefone": fmt_tel(tel),
                   "telefone_corporativo": fmt_tel(tel_corp) if tel_corp.strip() else "", "vaga": vaga,
                   "email_corporativo": email_corp.strip().lower(),
-                  "regiao_cidade": titulo_nome(reg_cidade) if reg_cidade.strip() else "", "regiao_uf": reg_uf,
+                  "regiao_cidade": reg_cidade, "regiao_uf": reg_uf,
                   **{c: v.strip() for c, v in bancarios.items()}}
         if pessoais:
             end = pessoais["end"]
