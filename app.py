@@ -68,7 +68,8 @@ UPLOAD_DIR = DATA_DIR / "uploads"
 COLUNAS = [
     "id", "codigo_acesso", "criado_em", "atualizado_em",
     # Etapa 1
-    "nome", "email", "email_corporativo", "telefone", "telefone_corporativo", "vaga", "status_entrevista", "obs_entrevista", "curriculo",
+    "nome", "email", "email_corporativo", "telefone", "telefone_corporativo", "vaga", "regiao_cidade", "regiao_uf",
+    "status_entrevista", "obs_entrevista", "curriculo",
     "avaliacao_nota", "avaliacao_resumo", "avaliacao",
     # Etapa 3 (formulário do candidato: dados e CNPJ)
     "nome_completo", "cpf", "rg", "data_nascimento", "endereco", "estado_civil",
@@ -462,7 +463,13 @@ def enviar_resumo(r, mudancas, check_tj=False):
         smtp.send_message(msg)
 
 
-def criar(nome, email, telefone, vaga, status):
+def fmt_regiao(r):
+    """Região de atuação: Cidade/UF (vazio se não preenchida)."""
+    cid, uf = str(r.get("regiao_cidade", "") or "").strip(), str(r.get("regiao_uf", "") or "").strip()
+    return f"{cid}/{uf}" if cid and uf else cid or uf
+
+
+def criar(nome, email, telefone, vaga, status, regiao_cidade="", regiao_uf=""):
     df = carregar()
     novo = {c: "" for c in COLUNAS}
     novo.update(
@@ -471,6 +478,7 @@ def criar(nome, email, telefone, vaga, status):
         criado_em=agora(), atualizado_em=agora(),
         nome=nome.strip(), email=email.strip().lower(), telefone=telefone.strip(),
         vaga=vaga.strip(), status_entrevista=status,
+        regiao_cidade=titulo_nome(regiao_cidade) if regiao_cidade.strip() else "", regiao_uf=regiao_uf,
     )
     if usa_firestore():
         _gravar_firestore(novo)
@@ -1920,6 +1928,8 @@ def cadastrar_candidato():
         "nc_email": erro_email(ss.get("nc_email", "")),
         "nc_tel": erro_tel(ss.get("nc_tel", "")),
         "nc_vaga": "" if ss.get("nc_vaga") else "Selecione a vaga.",
+        "nc_reg_cidade": erro_texto(ss.get("nc_reg_cidade", "")),
+        "nc_reg_uf": "" if ss.get("nc_reg_uf") else "Selecione o estado.",
     }
     email = ss.get("nc_email", "").strip().lower()
     if not erros["nc_email"] and (carregar()["email"] == email).any():
@@ -1928,7 +1938,8 @@ def cadastrar_candidato():
     if ss["nc_erros"]:
         return
     nome = titulo_nome(ss["nc_nome"])
-    novo = criar(nome, email, fmt_tel(ss["nc_tel"]), ss["nc_vaga"], ss.get("nc_status") or STATUS_ENTREVISTA[0])
+    novo = criar(nome, email, fmt_tel(ss["nc_tel"]), ss["nc_vaga"], ss.get("nc_status") or STATUS_ENTREVISTA[0],
+                 ss["nc_reg_cidade"].strip(), ss["nc_reg_uf"])
     versao = ss.get("nc_versao", 0)
     anexos = {}
     if ss.get(f"nc_cv_{versao}") is not None:
@@ -1938,7 +1949,7 @@ def cadastrar_candidato():
     if anexos:
         atualizar(novo["id"], **anexos)
     # Atribui valores vazios em vez de apagar as chaves: apagar não limpa o que já está na tela.
-    ss.update(nc_nome="", nc_email="", nc_tel="", nc_vaga=None, nc_status=STATUS_ENTREVISTA[0])
+    ss.update(nc_nome="", nc_email="", nc_tel="", nc_vaga=None, nc_status=STATUS_ENTREVISTA[0], nc_reg_cidade="", nc_reg_uf=None)
     ss.pop("nc_cv_msg", None)
     ss["nc_versao"] = ss.get("nc_versao", 0) + 1  # troca a chave do upload para limpá-lo
     ss["nc_ok"] = novo
@@ -1968,6 +1979,11 @@ def novo_candidato():
         campo_celular(c1, "nc_tel", erros.get("nc_tel"))
         c2.selectbox("Vaga / Cargo *", VAGAS, index=None, placeholder="Selecione a vaga", key="nc_vaga")
         mostrar_erro(c2, erros.get("nc_vaga"))
+        c1, c2 = st.columns([3, 1])
+        c1.text_input("Região · Cidade *", key="nc_reg_cidade", placeholder="Cidade onde vai atuar")
+        mostrar_erro(c1, erros.get("nc_reg_cidade"))
+        c2.selectbox("Região · UF *", UFS[1:], index=None, placeholder="UF", key="nc_reg_uf")
+        mostrar_erro(c2, erros.get("nc_reg_uf"))
         st.selectbox("Status da entrevista", STATUS_ENTREVISTA, key="nc_status")
         st.file_uploader("Avaliação completa (.md, .pdf ou .docx, opcional)", type=["md", "pdf", "docx"],
                          key=f"nc_av_{ss.get('nc_versao', 0)}")
@@ -1984,6 +2000,7 @@ COLUNAS_LOTE = {
     "Cidade": "cidade", "Bairro": "bairro", "Endereço (rua)": "logradouro", "Número": "numero",
     "Complemento": "complemento", "CNPJ": "cnpj", "Razão social": "razao_social", "Banco": "banco",
     "Agência": "agencia", "Conta": "conta", "Chave PIX": "chave_pix", "Vaga": "vaga",
+    "Região - Cidade": "regiao_cidade", "Região - UF": "regiao_uf",
     "Início da operação": "operacao_iniciada_em",
 }
 
@@ -2030,6 +2047,8 @@ def ler_linha_lote(linha):
         "cnpj": so_digitos(d["cnpj"]), "razao_social": d["razao_social"],
         "banco": d["banco"], "agencia": d["agencia"], "conta": d["conta"], "chave_pix": d["chave_pix"],
         "vaga": d["vaga"] if d["vaga"] in VAGAS else "",
+        "regiao_cidade": titulo_nome(d["regiao_cidade"]) if d["regiao_cidade"] else "",
+        "regiao_uf": d["regiao_uf"].upper() if d["regiao_uf"].upper() in UFS else "",
         "operacao_iniciada_em": _data_lote(d["operacao_iniciada_em"]),
     }
 
@@ -2067,7 +2086,7 @@ def montar_registro_lote(linha):
     vaga = d["vaga"] or "Gerente de Negócios"
     reg.update({c: d[c] for c in ("nome_completo", "cpf", "rg", "data_nascimento", "telefone",
                                   "telefone_corporativo", "email", "email_corporativo", "estado_civil",
-                                  "banco", "agencia", "conta", "chave_pix")})
+                                  "banco", "agencia", "conta", "chave_pix", "regiao_cidade", "regiao_uf")})
     reg.update(nome=d["nome_completo"], vaga=vaga, status_entrevista="Aprovado",
                obs_entrevista="Cadastro em lote: prestador que já atuava antes do sistema.",
                status_final=STATUS_ATIVO, form_enviado_em=agora(),
@@ -2103,7 +2122,8 @@ def mudancas_lote(r, linha, consultar=False):
     d = ler_linha_lote(linha)
     campos, avisos = {}, []
     simples = ("nome_completo", "cpf", "rg", "data_nascimento", "telefone", "telefone_corporativo", "email",
-               "email_corporativo", "estado_civil", "vaga", "banco", "agencia", "conta", "chave_pix")
+               "email_corporativo", "estado_civil", "vaga", "banco", "agencia", "conta", "chave_pix",
+               "regiao_cidade", "regiao_uf")
     for c in simples:
         atual = r[c] or (r["nome"] if c == "nome_completo" else "")  # a planilha mostra o nome quando falta o completo
         if d[c] and d[c] != atual:
@@ -2148,6 +2168,7 @@ def planilha_cadastros(df):
             "Complemento": r["complemento"], "CNPJ": fmt_cnpj(r["cnpj"]) if r["cnpj"] else "",
             "Razão social": r["razao_social"], "Banco": r["banco"], "Agência": r["agencia"], "Conta": r["conta"],
             "Chave PIX": r["chave_pix"], "Vaga": r["vaga"],
+            "Região - Cidade": r["regiao_cidade"], "Região - UF": r["regiao_uf"],
             "Início da operação": data_inicio_br(r["operacao_iniciada_em"]) if r["operacao_iniciada_em"] else "",
         })
     tab = pd.DataFrame(linhas, columns=[COL_ID_LOTE, COL_SITUACAO_LOTE] + list(COLUNAS_LOTE))
@@ -2286,9 +2307,9 @@ def base_completa():
     df["cnpj_sit"] = df.apply(
         lambda r: "" if not r["form_enviado_em"] else ("Regular" if not cnpj_pendente(r) else "Pendente"), axis=1)
     st.dataframe(
-        df[["nome", "codigo_acesso", "vaga", "email", "email_corporativo", "telefone", "telefone_corporativo", "status_entrevista", "avaliacao_nota",
+        df.assign(regiao=df.apply(fmt_regiao, axis=1))[["nome", "codigo_acesso", "vaga", "regiao", "email", "email_corporativo", "telefone", "telefone_corporativo", "status_entrevista", "avaliacao_nota",
             "situacao", "cnpj_sit", "padrinho", "atualizado_em"]]
-        .rename(columns={"nome": "Nome", "codigo_acesso": "Código de acesso", "vaga": "Vaga", "email": "E-mail pessoal",
+        .rename(columns={"nome": "Nome", "codigo_acesso": "Código de acesso", "vaga": "Vaga", "regiao": "Região", "email": "E-mail pessoal",
                          "email_corporativo": "E-mail corporativo", "telefone": "Tel. pessoal", "telefone_corporativo": "Tel. corporativo", "status_entrevista": "Entrevista", "avaliacao_nota": "Nota",
                          "situacao": "Situação", "cnpj_sit": "CNPJ", "padrinho": "Padrinho",
                          "atualizado_em": "Atualizado em"}),
@@ -2490,6 +2511,11 @@ def dialogo_editar(r):
     opcoes_vaga = VAGAS + ([r["vaga"]] if r["vaga"] and r["vaga"] not in VAGAS else [])
     vaga = st.selectbox("Vaga / Cargo *", opcoes_vaga,
                         index=opcoes_vaga.index(r["vaga"]) if r["vaga"] in opcoes_vaga else 0, key=f"ed_vaga_{pid}")
+    c_r1, c_r2 = st.columns([3, 1])
+    reg_cidade = c_r1.text_input("Região · Cidade", r["regiao_cidade"], key=f"ed_regc_{pid}",
+                                 placeholder="Cidade onde atua")
+    reg_uf = c_r2.selectbox("Região · UF", UFS, index=UFS.index(r["regiao_uf"]) if r["regiao_uf"] in UFS else 0,
+                            key=f"ed_regu_{pid}")
     if email.strip().lower() != r["email"]:
         st.caption("⚠️ Ao trocar o e-mail, avise o candidato: ele passa a entrar com o e-mail novo.")
     pessoais = {}
@@ -2528,7 +2554,9 @@ def dialogo_editar(r):
             st.rerun()
         campos = {"nome": titulo_nome(nome), "email": email.strip().lower(), "telefone": fmt_tel(tel),
                   "telefone_corporativo": fmt_tel(tel_corp) if tel_corp.strip() else "", "vaga": vaga,
-                  "email_corporativo": email_corp.strip().lower(), **{c: v.strip() for c, v in bancarios.items()}}
+                  "email_corporativo": email_corp.strip().lower(),
+                  "regiao_cidade": titulo_nome(reg_cidade) if reg_cidade.strip() else "", "regiao_uf": reg_uf,
+                  **{c: v.strip() for c, v in bancarios.items()}}
         if pessoais:
             end = pessoais["end"]
             campos.update(nome_completo=titulo_nome(pessoais["nome_completo"]), cpf=so_digitos(pessoais["cpf"]),
@@ -2598,7 +2626,8 @@ def ficha_prestador(r):
     elif st.session_state.get("editar_aberto") == r["id"]:
         dialogo_editar(r)
     html(f'<div class="hero"><h2>{esc(r["nome"])}</h2>'
-         f'<p>{esc(r["vaga"])} · Código de acesso <code>{esc(r["codigo_acesso"])}</code></p>'
+         f'<p>{esc(r["vaga"])} · 📍 Região {esc(fmt_regiao(r)) or "—"} · '
+         f'Código de acesso <code>{esc(r["codigo_acesso"])}</code></p>'
          f'<p>✉️ Pessoal {esc(r["email"])} · 📧 Corporativo {esc(r["email_corporativo"]) or "—"} · '
          f'📱 Pessoal {esc(r["telefone"]) or "—"} · 🏢 Corporativo {esc(r["telefone_corporativo"]) or "—"}</p>'
          f'<p><b>{situacao_ficha(r)}</b></p></div>')
@@ -2843,7 +2872,7 @@ def onepage_html(r):
             f"</table></td></tr>"
             f'<tr><td style="padding:4px 14px 8px"><table width="100%" cellpadding="0" cellspacing="0">{linhas}'
             f"</table></td></tr></table>")
-    dados = [("Vaga", r["vaga"]), ("E-mail", r["email"])]
+    dados = [("Vaga", r["vaga"]), ("Região", fmt_regiao(r) or "—"), ("E-mail", r["email"])]
     if r["email_corporativo"]:
         dados.append(("E-mail corporativo", r["email_corporativo"]))
     dados.append(("Tel. pessoal", r["telefone"]))
